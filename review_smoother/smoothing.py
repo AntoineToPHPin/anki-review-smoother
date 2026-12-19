@@ -691,14 +691,45 @@ def _steepest_step(curve: Sequence[int]) -> int:
     return max((a - b for a, b in zip(curve, curve[1:])), default=0)
 
 
-def regular_staircase(due: Sequence[int], total: int) -> List[int]:
+# A plateau lasts at most this many times as long as the one above it, when
+# that one lasts two days or more.
+PLATEAU_GROWTH = 2
+
+
+def regular_staircase(
+    due: Sequence[int], total: int, growth: Optional[int] = PLATEAU_GROWTH
+) -> List[int]:
+    """The curve of `smooth`: `_regular_staircase` with plateaus at most
+    `growth` times as long as the one above, unless that raises J1 (author,
+    2026-12-19: to keep to the maximum, the search would rather climb in
+    one-day steps, Geographie over 365 days 7, 6, 5, 4, 3 x 153 instead of
+    4 x 10, 3 x 147), or no curve keeps to it: then without the maximum."""
+    plain = _regular_staircase(due, total, None)
+    if growth is None:
+        return plain
+    if plain is None:
+        raise ValueError("No regular staircase reaches the total.")  # cannot happen
+    capped = _regular_staircase(due, total, growth)
+    if capped is None or capped[0] > plain[0]:
+        return plain
+    return capped
+
+
+def _regular_staircase(
+    due: Sequence[int], total: int, growth: Optional[int]
+) -> Optional[List[int]]:
     """The most regular staircase holding `total` cards over the days of
     `due` (cards due on days 1, 2...), reachable by advancing cards only.
 
     Regular (the author's rule, 2026-11-16): going down, each plateau (days
-    at one level) lasts **at least as long as the one above it**, and the
-    curve goes down one card at a time. Two exceptions: the last plateau,
-    cut by the end of the window, and the 0s, may be of any length; and
+    at one level) lasts **at least as long as the one above it**, and
+    (2026-12-19) **at most `growth` times as long** when that one lasts two
+    days or more (none: no maximum; below a one-day plateau, a peak or a
+    steep start, none either, so the peak is not lengthened to keep to it),
+    and
+    the curve goes down one card at a time. Two exceptions: the last plateau,
+    cut by the end of the window, and the 0s, may be of any length (a
+    plateau longer than allowed is therefore followed by 0s only); and
     between plateaus of one day (a steep start, 55, 51, 48...), the curve may
     go down by more than one card, by never more than the step before (6, 4,
     4 is a cliff: not allowed).
@@ -720,7 +751,8 @@ def regular_staircase(due: Sequence[int], total: int) -> List[int]:
     day, level and cards (a shorter plateau, no longer to wait, no more
     advance), states that cannot keep up with the cards due without going
     above their level, and states whose fastest descent already holds too
-    many cards. The bound: the cheapest curve of whole cards, never
+    many cards. None if no curve keeps to the maximum (a steep start may
+    need a long plateau below it). The bound: the cheapest curve of whole cards, never
     increasing, above what is due (the least concave majorant of the due
     counts from the state, rounded down and its daily counts sorted, as in
     `auto_curve`), shape rule left out.
@@ -782,17 +814,25 @@ def regular_staircase(due: Sequence[int], total: int) -> List[int]:
         return cards
 
     unlimited = total + 1
-    # Node: (day, level, run, wait, step_cap, cards).
-    Node = Tuple[int, int, int, int, int, int]
-    fronts: Dict[Tuple[int, int, int, int], List[Tuple[int, int, int]]] = {}
+    # Longest a plateau may last: below a plateau of `run` days; `free`
+    # above the first one; `last` once it is longer than allowed (it must
+    # then last until the window ends, or until the 0s).
+    free, last = total + days + 1, -1
+
+    def longest(run: int) -> int:
+        return free if growth is None or run < 2 else growth * run
+
+    # Node: (day, level, run, wait, step_cap, cards, longest).
+    Node = Tuple[int, int, int, int, int, int, int]
+    fronts: Dict[Tuple[int, int, int, int, int], List[Tuple[int, int, int]]] = {}
     parents: Dict[Tuple[Node, int], Optional[Tuple[Node, int]]] = {}
     heap: list = []
     order = 0
 
     def push(node: Node, advance: int, parent: Optional[Tuple[Node, int]]) -> None:
         nonlocal order
-        day, level, run, wait, cap, cards = node
-        key = (day, level, cap, cards)
+        day, level, run, wait, cap, cards, most = node
+        key = (day, level, cap, cards, most)
         front = fronts.setdefault(key, [])
         if any(r <= run and w <= wait and a <= advance for r, w, a in front):
             return
@@ -812,12 +852,12 @@ def regular_staircase(due: Sequence[int], total: int) -> List[int]:
         heapq.heappush(heap, (advance + bound(day, cards), advance, order, node))
 
     for top in range(max(1, due_by[1]), total + 1):
-        push((1, top, 1, 0, unlimited, top), top - due_by[1], None)
+        push((1, top, 1, 0, unlimited, top, free), top - due_by[1], None)
 
     while heap:
         _, advance, _, node = heapq.heappop(heap)
-        day, level, run, wait, cap, cards = node
-        if (run, wait, advance) not in fronts.get((day, level, cap, cards), ()):
+        day, level, run, wait, cap, cards, most = node
+        if (run, wait, advance) not in fronts.get((day, level, cap, cards, most), ()):
             continue  # dominated since it was pushed
         if day == days:
             if cards != total:
@@ -836,31 +876,39 @@ def regular_staircase(due: Sequence[int], total: int) -> List[int]:
         stretchable = level == 0 or cap <= 1 or cap == unlimited
         if stretchable and due_by[day + 1] <= more <= total:
             if level == 0:
-                push((day + 1, 0, 0, 0, 0, more), advance + more - due_by[day + 1], here)
+                push((day + 1, 0, 0, 0, 0, more, free), advance + more - due_by[day + 1], here)
             else:
                 push(
-                    (day + 1, level, run + 1, max(0, wait - 1), 1, more),
+                    (day + 1, level, run + 1, max(0, wait - 1), 1, more,
+                     last if run + 1 > most else most),
                     advance + more - due_by[day + 1],
                     here,
                 )
         # Down, once the plateau is long enough; the next one lasts at least
-        # as long.
+        # as long, and at most `growth` times as long. After a plateau longer
+        # than allowed, only down to 0.
         if wait == 0 and level > 0:
             for drop in range(1, min(level, cap if run == 1 else 1) + 1):
                 below = level - drop
+                if most == last and below > 0:
+                    continue
                 more = cards + below
                 if not due_by[day + 1] <= more <= total:
                     continue
                 if below == 0:
                     if more == total:
-                        push((day + 1, 0, 0, 0, 0, more), advance + more - due_by[day + 1], here)
+                        push(
+                            (day + 1, 0, 0, 0, 0, more, free),
+                            advance + more - due_by[day + 1],
+                            here,
+                        )
                 else:
                     push(
-                        (day + 1, below, 1, run - 1, drop, more),
+                        (day + 1, below, 1, run - 1, drop, more, longest(run)),
                         advance + more - due_by[day + 1],
                         here,
                     )
-    raise ValueError("No regular staircase reaches the total.")  # cannot happen
+    return None
 
 
 @dataclass(frozen=True)

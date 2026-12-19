@@ -198,10 +198,13 @@ def plateau_lengths(curve):
     return lengths
 
 
-def is_regular(curve):
+def is_regular(curve, growth=2):
     """The rule of `regular_staircase`: plateaus at least as long as the one
-    above, steps of one card except between one-day plateaus (never larger
-    than the step before); the last plateau and the 0s are free."""
+    above and at most `growth` times as long when that one lasts two days or
+    more (None: no maximum), steps of
+    one card except between one-day plateaus (never larger than the step
+    before); the last plateau and the 0s are free (the last one before the
+    0s too, for the maximum)."""
     plateaus = []
     for level in curve:
         if plateaus and plateaus[-1][0] == level:
@@ -221,6 +224,11 @@ def is_regular(curve):
     for (level, days), (below, below_days) in zip(plateaus, plateaus[1:-1]):
         if below > 0 and below_days < days:
             return False
+    if growth is not None:
+        lasting = [p for p in plateaus if p[0] > 0][:-1]
+        for (level, days), (below, below_days) in zip(lasting, lasting[1:]):
+            if days >= 2 and below_days > growth * days:
+                return False
     return True
 
 
@@ -269,7 +277,7 @@ class RegularStaircaseTest(unittest.TestCase):
         for curve in (
             [5, 4, 4, 3, 3, 3, 2, 2, 2, 2],
             [4] * 13 + [3] * 77,
-            [3, 2, 2, 2, 1, 1, 1, 1, 0, 0],
+            [3, 2, 2, 1, 1, 1, 1, 0, 0, 0],
         ):
             self.assertEqual(regular_staircase(curve, sum(curve)), curve)
 
@@ -297,23 +305,78 @@ class RegularStaircaseTest(unittest.TestCase):
         self.assertEqual(sum(curve), 10)
         self.assertTrue(is_regular(curve), curve)
 
+    def test_plateaus_at_most_twice_as_long(self):
+        # Bepo::Caracteres over 90 days (2026-12-19): 5 x 2 then 4 x 5 was
+        # too sudden for the author; at most twice as long, 5 x 4, 4 x 8.
+        # Its due counts that day, 4 cards pulled in from after the window.
+        due = [27, 23, 21, 19, 18, 17, 16, 15] + staircase(
+            [(level, 2) for level in range(14, 4, -1)]
+            + [(4, 5), (3, 17), (2, 34), (1, 6)]
+        )
+        self.assertFalse(is_regular(regular_staircase(due, sum(due) + 4, None)))
+        curve = regular_staircase(due, sum(due) + 4)
+        self.assertTrue(is_regular(curve), curve)
+        self.assertEqual(curve[:26], due[:26])
+        self.assertEqual(
+            curve[26:], staircase([(5, 4), (4, 8), (3, 14), (2, 27), (1, 11)])
+        )
+
+    def test_a_one_day_peak_is_not_lengthened(self):
+        # Paroles de chansons (entieres), 31 days (2026-12-19): 4, 3 x 13
+        # became 4 x 4, 3 x 7 to keep the 3s at most twice as long as the 4.
+        due = staircase([(4, 1), (3, 13), (2, 17)])
+        self.assertEqual(regular_staircase(due, sum(due)), due)
+
+    def test_j1_is_not_raised_to_keep_to_the_maximum(self):
+        # Geographie over 365 days (2026-12-19): 4 x 10, 3 x 147 would have
+        # become 7, 6, 5, 4, 3 x 153.
+        due = staircase([(4, 10), (3, 147), (2, 168), (1, 40)])
+        self.assertEqual(regular_staircase(due, sum(due)), due)
+
+    def test_last_plateau_may_be_longer_than_twice(self):
+        # Cut by the window (Pays, 3 x 37, 2 x 46), or before the 0s.
+        for curve in ([3] * 10 + [2] * 80, [2] * 4 + [1] * 30 + [0] * 6):
+            self.assertEqual(regular_staircase(curve, sum(curve)), curve)
+
+    def test_without_a_curve_at_most_twice_as_long(self):
+        # 7 cards due tomorrow, then one a day: the 1s must last.
+        due = [7, 1, 1, 1, 1, 1, 1, 1, 1]
+        curve = regular_staircase(due, sum(due) + 1)
+        self.assertEqual(sum(curve), sum(due) + 1)
+        self.assertTrue(is_regular(curve, None), curve)
+
     def test_least_advance_among_all_regular_staircases(self):
         rng = random.Random(16)
-        for _ in range(300):
-            days = rng.randint(1, 7)
+        for _ in range(500):
+            days = rng.randint(1, 8)
             due = [rng.randint(0, 4) for _ in range(days)]
             total = sum(due) + rng.randint(0, 2)
             curve = regular_staircase(due, total)
-            self.assertTrue(is_regular(curve), (due, total, curve))
+            reachable = [
+                c
+                for c in non_increasing(days, total, total)
+                if all(g >= n for g, n in zip(accumulate(c), accumulate(due)))
+            ]
             self.assertEqual(sum(curve), total)
             for got, needed in zip(accumulate(curve), accumulate(due)):
                 self.assertGreaterEqual(got, needed)
-            best = min(
-                advance(c, due)
-                for c in non_increasing(days, total, total)
-                if is_regular(c)
-                and all(g >= n for g, n in zip(accumulate(c), accumulate(due)))
+            plain = regular_staircase(due, total, None)
+            self.assertEqual(
+                advance(plain, due),
+                min(advance(c, due) for c in reachable if is_regular(c, None)),
             )
+            capped = [c for c in reachable if is_regular(c)]
+            best = min((advance(c, due) for c in capped), default=None)
+            # The maximum is kept unless no curve keeps to it or it raises J1.
+            if curve != plain:
+                self.assertTrue(is_regular(curve), (due, total, curve))
+                self.assertEqual(advance(curve, due), best, (due, total, curve))
+                self.assertLessEqual(curve[0], plain[0])
+            elif not is_regular(curve):
+                self.assertTrue(
+                    all(c[0] > plain[0] for c in capped if advance(c, due) == best),
+                    (due, total, curve),
+                )
             self.assertEqual(advance(curve, due), best, (due, total, curve))
 
     def test_long_window_is_quick(self):
